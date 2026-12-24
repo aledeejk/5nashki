@@ -13,19 +13,21 @@ struct SampleRecord {
     int best_dir = -1;
 };
 
-// Генерация случайных позиций с отсевом по разрешимости, эвристике и точным A*.
+struct DatasetSplit {
+    std::vector<SampleRecord> train;
+    std::vector<SampleRecord> val;
+    std::vector<SampleRecord> test;
+};
+
 std::vector<SampleRecord> buildRandomSamples(int target_count, int depth_limit, int max_tries);
+std::vector<SampleRecord> buildBfsSamples(int depth_limit, size_t cap = static_cast<size_t>(-1));
+std::vector<SampleRecord> buildWalkSamples(int target_count, int min_len, int max_len, int max_tries);
 
-// Обратный обход в ширину от целевой позиции с точными глубинами и действиями.
-std::vector<SampleRecord> buildBfsSamples(int depth_limit,
-    size_t cap = static_cast<size_t>(-1));
+std::vector<SampleRecord> deduplicateSamples(const std::vector<SampleRecord>& records);
+DatasetSplit splitSamples(const std::vector<SampleRecord>& records,
+    double train_ratio = 0.7,
+    double val_ratio = 0.15,
+    unsigned seed = 42);
 
-// Случайные блуждания от цели без мгновенного отката с разметкой через A*.
-std::vector<SampleRecord> buildWalkSamples(int target_count,
-    int min_len,
-    int max_len,
-    int max_tries);
-
-void                      writeSamplesCsv(const std::string& file_path,
-    const std::vector<SampleRecord>& records);
+void writeSamplesCsv(const std::string& file_path, const std::vector<SampleRecord>& records);
 std::vector<SampleRecord> readSamplesCsv(const std::string& file_path);

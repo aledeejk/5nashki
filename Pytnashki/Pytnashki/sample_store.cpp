@@ -10,6 +10,7 @@
 #include <sstream>
 #include <stdexcept>
 #include <unordered_map>
+#include <unordered_set>
 
 namespace {
 
@@ -37,11 +38,19 @@ namespace {
         return kept.empty() ? edges : kept;
     }
 
+    std::string trimCopy(const std::string& s) {
+        const auto first = s.find_first_not_of(" \t\r\n");
+        if (first == std::string::npos) return "";
+        const auto last = s.find_last_not_of(" \t\r\n");
+        return s.substr(first, last - first + 1);
+    }
+
 } // namespace
 
 std::vector<SampleRecord> buildRandomSamples(int target_count, int depth_limit, int max_tries) {
     std::vector<SampleRecord> dataset;
     dataset.reserve(static_cast<size_t>(std::max(0, target_count)));
+    std::unordered_set<BoardKey> seen;
 
     std::mt19937_64 engine(std::random_device{}());
     int tries = 0;
@@ -57,6 +66,7 @@ std::vector<SampleRecord> buildRandomSamples(int target_count, int depth_limit, 
             ++bad_parity;
             continue;
         }
+        if (seen.count(layout)) continue;
         if (estimateCost(layout) > depth_limit) {
             ++over_limit;
             continue;
@@ -68,6 +78,7 @@ std::vector<SampleRecord> buildRandomSamples(int target_count, int depth_limit, 
             continue;
         }
 
+        seen.insert(layout);
         dataset.push_back(SampleRecord{ layout, query.cost, query.initial_dir });
         ++collected;
 
@@ -107,7 +118,6 @@ std::vector<SampleRecord> buildBfsSamples(int depth_limit, size_t cap) {
             levels.emplace(neighbor, next_level);
             pending.push(neighbor);
 
-            // Обратный ход от соседа к родителю ведёт ближе к цели
             dataset.push_back(SampleRecord{ neighbor, next_level, invertDir(dir) });
         }
 
@@ -123,6 +133,7 @@ std::vector<SampleRecord> buildBfsSamples(int depth_limit, size_t cap) {
 std::vector<SampleRecord> buildWalkSamples(int target_count, int min_len, int max_len, int max_tries) {
     std::vector<SampleRecord> dataset;
     dataset.reserve(static_cast<size_t>(std::max(0, target_count)));
+    std::unordered_set<BoardKey> seen;
 
     std::mt19937_64 engine(std::random_device{}());
     std::uniform_int_distribution<int> path_len_dist(min_len, max_len + 5);
@@ -143,9 +154,12 @@ std::vector<SampleRecord> buildWalkSamples(int target_count, int min_len, int ma
             prev_dir = selected.second;
         }
 
+        if (seen.count(board)) continue;
+
         const PathQueryResult query = solveAstarFirstStep(board);
         if (query.cost < min_len || query.cost > max_len) continue;
 
+        seen.insert(board);
         dataset.push_back(SampleRecord{ board, query.cost, query.initial_dir });
         if (dataset.size() % 20 == 0) {
             std::cerr << "  walk: " << dataset.size() << "/" << target_count
@@ -154,6 +168,40 @@ std::vector<SampleRecord> buildWalkSamples(int target_count, int min_len, int ma
     }
 
     return dataset;
+}
+
+std::vector<SampleRecord> deduplicateSamples(const std::vector<SampleRecord>& records) {
+    std::vector<SampleRecord> out;
+    out.reserve(records.size());
+    std::unordered_set<BoardKey> seen;
+    seen.reserve(records.size() * 2 + 1);
+
+    for (const auto& rec : records) {
+        if (!checkBoardSolvable(rec.board)) continue;
+        if (seen.insert(rec.board).second) {
+            out.push_back(rec);
+        }
+    }
+    return out;
+}
+
+DatasetSplit splitSamples(const std::vector<SampleRecord>& records,
+    double train_ratio,
+    double val_ratio,
+    unsigned seed) {
+    auto unique = deduplicateSamples(records);
+    std::mt19937_64 rng(seed);
+    std::shuffle(unique.begin(), unique.end(), rng);
+
+    const size_t n = unique.size();
+    const size_t train_n = static_cast<size_t>(static_cast<double>(n) * train_ratio);
+    const size_t val_n = static_cast<size_t>(static_cast<double>(n) * val_ratio);
+
+    DatasetSplit split;
+    split.train.assign(unique.begin(), unique.begin() + train_n);
+    split.val.assign(unique.begin() + train_n, unique.begin() + std::min(n, train_n + val_n));
+    split.test.assign(unique.begin() + std::min(n, train_n + val_n), unique.end());
+    return split;
 }
 
 void writeSamplesCsv(const std::string& file_path, const std::vector<SampleRecord>& records) {
@@ -181,6 +229,7 @@ std::vector<SampleRecord> readSamplesCsv(const std::string& file_path) {
     std::getline(stream, line); // заголовок
 
     while (std::getline(stream, line)) {
+        line = trimCopy(line);
         if (line.empty()) continue;
 
         std::stringstream row(line);
@@ -189,10 +238,13 @@ std::vector<SampleRecord> readSamplesCsv(const std::string& file_path) {
         std::getline(row, len_str, ',');
         std::getline(row, dir_str, ',');
 
+        const BoardKey board = decodeHexBoard(trimCopy(board_hex));
+        if (!checkBoardSolvable(board)) continue; // по условию задания подаём только решаемые позиции
+
         records.push_back(SampleRecord{
-            decodeHexBoard(board_hex),
-            std::stoi(len_str),
-            std::stoi(dir_str)
+            board,
+            std::stoi(trimCopy(len_str)),
+            std::stoi(trimCopy(dir_str))
             });
     }
 

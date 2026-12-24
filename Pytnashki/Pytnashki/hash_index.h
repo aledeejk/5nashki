@@ -10,7 +10,7 @@ class OpenHashIndex {
 public:
     explicit OpenHashIndex(size_t shift_bits = 22)
         : bucket_mask_((BoardKey{ 1 } << shift_bits) - 1),
-        key_slots_(bucket_mask_ + 1, 0),
+        key_slots_(bucket_mask_ + 1, 0), // ключи, значения, флаги состояния
         val_slots_(bucket_mask_ + 1, 0),
         cell_state_(bucket_mask_ + 1, 0) {
     }

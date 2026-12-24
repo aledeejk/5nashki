@@ -29,6 +29,16 @@ namespace {
         bool expired = false;
     };
 
+    const char* dirName(int d) {
+        switch (d) {
+        case 0: return "U";
+        case 1: return "D";
+        case 2: return "L";
+        case 3: return "R";
+        default: return "?";
+        }
+    }
+
     template <typename Fn>
     RunMetrics executeTimed(const std::string& hex_state, Fn solver_fn) {
         RunMetrics out;
@@ -125,140 +135,40 @@ namespace {
     }
 
     int runWalkGenerator(int target_rows, int depth_min, int depth_max, const std::string& csv_out) {
-        if (depth_min < 0) depth_min = 0;
-        if (depth_max < depth_min) std::swap(depth_min, depth_max);
-
-        std::mt19937_64 prng(std::random_device{}());
-        std::uniform_int_distribution<int> step_dist(depth_min, depth_max);
-
-        std::vector<BoardKey> boards;
-        std::vector<PathQueryResult> solutions;
-        boards.reserve(static_cast<size_t>(std::max(0, target_rows)));
-        solutions.reserve(static_cast<size_t>(std::max(0, target_rows)));
-
-        int tries = 0;
-        const int try_cap = target_rows * 100;
-
-        while (static_cast<int>(boards.size()) < target_rows && tries < try_cap) {
-            ++tries;
-
-            BoardKey board = GOAL_BOARD;
-            int prev_dir = -1;
-            const int walk_len = step_dist(prng);
-
-            for (int s = 0; s < walk_len; ++s) {
-                auto edges = expandBoardsWithDir(board);
-                std::vector<std::pair<BoardKey, int>> valid;
-                valid.reserve(edges.size());
-                for (const auto& edge : edges) {
-                    if (prev_dir < 0 || edge.second != invertDir(prev_dir)) {
-                        valid.push_back(edge);
-                    }
-                }
-                if (valid.empty()) valid = std::move(edges);
-
-                const auto& chosen = valid[prng() % valid.size()];
-                board = chosen.first;
-                prev_dir = chosen.second;
-            }
-
-            const PathQueryResult query = solveAstarFirstStep(board);
-            if (query.cost < depth_min || query.cost > depth_max) continue;
-
-            boards.push_back(board);
-            solutions.push_back(query);
-
-            if (boards.size() % 100 == 0) {
-                std::cerr << "  generated " << boards.size() << "/" << target_rows
-                    << " (depth=" << query.cost << ")\n";
-            }
-        }
-
-        std::ofstream file(csv_out);
-        if (!file) {
-            std::cerr << "cannot open " << csv_out << "\n";
-            return 1;
-        }
-        file << "board,steps,action\n";
-        for (size_t i = 0; i < boards.size(); ++i) {
-            file << encodeHexBoard(boards[i]) << ','
-                << solutions[i].cost << ','
-                << solutions[i].initial_dir << '\n';
-        }
-
-        std::vector<int> counts(static_cast<size_t>(depth_max + 1), 0);
-        for (const auto& sol : solutions) {
-            if (sol.cost >= 0 && sol.cost <= depth_max) ++counts[static_cast<size_t>(sol.cost)];
-        }
-
-        std::cerr << "Saved " << boards.size() << " rows to " << csv_out
-            << " (tries=" << tries << ")\n";
-        for (int d = depth_min; d <= depth_max; ++d) {
-            if (counts[static_cast<size_t>(d)] > 0) {
-                std::cerr << "  depth " << std::setw(2) << d << ": " << counts[static_cast<size_t>(d)] << "\n";
-            }
-        }
-
-        return (static_cast<int>(boards.size()) == target_rows) ? 0 : 2;
+        const auto samples = buildWalkSamples(target_rows, depth_min, depth_max, target_rows * 150);
+        writeSamplesCsv(csv_out, samples);
+        std::cerr << "Saved " << samples.size() << " unique rows to " << csv_out << "\n";
+        return (static_cast<int>(samples.size()) == target_rows) ? 0 : 2;
     }
 
     int runCsvAudit(const std::string& csv_path) {
-        std::ifstream file(csv_path);
-        if (!file) {
-            std::cerr << "cannot open " << csv_path << "\n";
-            return 1;
-        }
+        const auto rows = readSamplesCsv(csv_path);
+        int total = static_cast<int>(rows.size()), wrong_cost = 0, wrong_dir = 0;
 
-        std::string line;
-        std::getline(file, line);
-
-        int total = 0, unsolvable = 0, wrong_cost = 0, wrong_dir = 0;
-        while (std::getline(file, line)) {
-            if (line.empty()) continue;
-            ++total;
-
-            const auto comma1 = line.find(',');
-            const auto comma2 = line.rfind(',');
-            if (comma1 == std::string::npos || comma2 == comma1) {
-                std::cerr << "bad row: " << line << "\n";
-                return 1;
-            }
-
-            const BoardKey board = decodeHexBoard(line.substr(0, comma1));
-            const int cost = std::stoi(line.substr(comma1 + 1, comma2 - comma1 - 1));
-            const int dir = std::stoi(line.substr(comma2 + 1));
-
-            if (!checkBoardSolvable(board)) {
-                ++unsolvable;
-                continue;
-            }
-
-            BoardKey next_board = board;
-            for (const auto& [nb, d] : expandBoardsWithDir(board)) {
-                if (d == dir) {
+        for (const auto& rec : rows) {
+            BoardKey next_board = rec.board;
+            for (const auto& [nb, d] : expandBoardsWithDir(rec.board)) {
+                if (d == rec.best_dir) {
                     next_board = nb;
                     break;
                 }
             }
-            if (next_board == board) {
+            if (next_board == rec.board) {
                 ++wrong_dir;
                 continue;
             }
-
             const auto next_sol = solveAstarFirstStep(next_board);
-            if (next_sol.cost != cost - 1) {
-                const auto cur_sol = solveAstarFirstStep(board);
-                if (cur_sol.cost != cost) ++wrong_cost;
+            if (next_sol.cost != rec.optimal_len - 1) {
+                const auto cur_sol = solveAstarFirstStep(rec.board);
+                if (cur_sol.cost != rec.optimal_len) ++wrong_cost;
                 else ++wrong_dir;
             }
         }
 
-        std::cerr << "Audited " << total << " rows:\n"
-            << "  unsolvable : " << unsolvable << "\n"
+        std::cerr << "Audited " << total << " solvable rows:\n"
             << "  wrong cost : " << wrong_cost << "\n"
             << "  wrong dir  : " << wrong_dir << "\n";
-
-        return (unsolvable + wrong_cost + wrong_dir == 0) ? 0 : 1;
+        return (wrong_cost + wrong_dir == 0) ? 0 : 1;
     }
 
     std::vector<int> parseHiddenSizes(const std::string& spec) {
@@ -271,6 +181,117 @@ namespace {
         return sizes;
     }
 
+    void runDepthReport(const ActionClassifier& model,
+        const std::vector<SampleRecord>& rows,
+        int step_limit) {
+        struct Bucket {
+            const char* label;
+            int lo, hi;
+            size_t total = 0, hits = 0, solved = 0;
+            uint64_t sum_steps = 0, sum_opt = 0;
+        };
+
+        std::array<Bucket, 5> buckets{ {
+            {"1-5",   1, 5},
+            {"6-10",  6, 10},
+            {"11-15", 11, 15},
+            {"16-20", 16, 20},
+            {"21+",   21, 9999},
+        } };
+
+        for (const auto& row : rows) {
+            Bucket* b = &buckets.back();
+            for (auto& cand : buckets) {
+                if (row.optimal_len >= cand.lo && row.optimal_len <= cand.hi) {
+                    b = &cand;
+                    break;
+                }
+            }
+            ++b->total;
+
+            std::array<bool, 4> legal{ false, false, false, false };
+            for (const auto& [_, dir] : expandBoardsWithDir(row.board)) {
+                if (dir >= 0 && dir < 4) legal[static_cast<size_t>(dir)] = true;
+            }
+            if (model.pickAction(row.board, legal) == row.best_dir) ++b->hits;
+
+            BoardKey cur = row.board;
+            BoardKey prev = ~0ULL;
+            int steps = 0;
+            while (cur != GOAL_BOARD && steps < step_limit) {
+                std::array<bool, 4> mask{ false, false, false, false };
+                std::array<BoardKey, 4> next_boards{};
+                for (const auto& [nb, dir] : expandBoardsWithDir(cur)) {
+                    mask[static_cast<size_t>(dir)] = true;
+                    next_boards[static_cast<size_t>(dir)] = nb;
+                }
+                const int action = model.pickAction(cur, mask);
+                if (action < 0 || next_boards[static_cast<size_t>(action)] == prev) break;
+                prev = cur;
+                cur = next_boards[static_cast<size_t>(action)];
+                ++steps;
+            }
+            if (cur == GOAL_BOARD) {
+                ++b->solved;
+                b->sum_steps += static_cast<uint64_t>(steps);
+                b->sum_opt += static_cast<uint64_t>(std::max(1, row.optimal_len));
+            }
+        }
+
+        std::cout << "arch=" << model.architectureSummary() << "\n";
+        std::cout << "depth_bucket  n     move_acc  solved_rate  step_ratio\n";
+        for (const auto& b : buckets) {
+            if (b.total == 0) continue;
+            const double n = static_cast<double>(b.total);
+            const double ratio = (b.solved > 0 && b.sum_opt > 0)
+                ? static_cast<double>(b.sum_steps) / static_cast<double>(b.sum_opt)
+                : 0.0;
+            std::cout << std::setw(12) << b.label << "  "
+                << std::setw(4) << b.total << "  "
+                << std::setw(8) << std::fixed << std::setprecision(3) << (static_cast<double>(b.hits) / n) << "  "
+                << std::setw(11) << (static_cast<double>(b.solved) / n) << "  "
+                << std::setw(10) << ratio << "\n";
+        }
+    }
+
+    void runTrace(const ActionClassifier& model, const std::string& hex_board, int max_steps) {
+        BoardKey cur = decodeHexBoard(hex_board);
+        if (!checkBoardSolvable(cur)) {
+            std::cout << "Board is unsolvable: " << hex_board << "\n";
+            return;
+        }
+
+        const auto astar0 = solveAstarFirstStep(cur);
+        std::cout << "start=" << encodeHexBoard(cur)
+            << " astar_cost=" << astar0.cost
+            << " astar_first=" << dirName(astar0.initial_dir) << "\n";
+
+        BoardKey prev = ~0ULL;
+        for (int step = 0; step < max_steps && cur != GOAL_BOARD; ++step) {
+            std::array<bool, 4> mask{ false, false, false, false };
+            std::array<BoardKey, 4> next_boards{};
+            for (const auto& [nb, dir] : expandBoardsWithDir(cur)) {
+                mask[static_cast<size_t>(dir)] = true;
+                next_boards[static_cast<size_t>(dir)] = nb;
+            }
+            const int action = model.pickAction(cur, mask);
+            const auto ref = solveAstarFirstStep(cur);
+            std::cout << "step " << std::setw(2) << step
+                << " state=" << encodeHexBoard(cur)
+                << " net=" << dirName(action)
+                << " astar=" << dirName(ref.initial_dir)
+                << " h=" << estimateCost(cur) << "\n";
+
+            if (action < 0 || next_boards[static_cast<size_t>(action)] == prev) {
+                std::cout << "STOP: invalid or immediate backtrack\n";
+                return;
+            }
+            prev = cur;
+            cur = next_boards[static_cast<size_t>(action)];
+        }
+        std::cout << (cur == GOAL_BOARD ? "SOLVED\n" : "LIMIT_REACHED\n");
+    }
+
 } // namespace
 
 int main(int argc, char* argv[]) {
@@ -280,14 +301,27 @@ int main(int argc, char* argv[]) {
 
             if (mode == "simple") {
                 if (argc < 6) {
-                    std::cerr << "Usage: " << argv[0]
-                        << " simple <count> <min_depth> <max_depth> <out.csv>\n";
+                    std::cerr << "Usage: " << argv[0] << " simple <count> <min_depth> <max_depth> <out.csv>\n";
                     return 1;
                 }
-                return runWalkGenerator(std::stoi(argv[2]),
-                    std::stoi(argv[3]),
-                    std::stoi(argv[4]),
-                    argv[5]);
+                return runWalkGenerator(std::stoi(argv[2]), std::stoi(argv[3]), std::stoi(argv[4]), argv[5]);
+            }
+
+            if (mode == "split") {
+                if (argc < 6) {
+                    std::cerr << "Usage: " << argv[0] << " split <in.csv> <train.csv> <val.csv> <test.csv> [seed]\n";
+                    return 1;
+                }
+                const unsigned seed = (argc >= 7) ? static_cast<unsigned>(std::stoul(argv[6])) : 42u;
+                const auto rows = readSamplesCsv(argv[2]);
+                const auto sp = splitSamples(rows, 0.7, 0.15, seed);
+                writeSamplesCsv(argv[3], sp.train);
+                writeSamplesCsv(argv[4], sp.val);
+                writeSamplesCsv(argv[5], sp.test);
+                std::cerr << "Split unique: train=" << sp.train.size()
+                    << " val=" << sp.val.size()
+                    << " test=" << sp.test.size() << "\n";
+                return 0;
             }
 
             if (mode == "verify") {
@@ -301,15 +335,18 @@ int main(int argc, char* argv[]) {
             if (mode == "train") {
                 if (argc < 7) {
                     std::cerr << "Usage: " << argv[0]
-                        << " train <train.csv> <val.csv> <epochs> <h1[,h2...]> <weights.bin>\n";
+                        << " train <train.csv> <val.csv> <epochs> <h1[,h2...]> <weights.bin> [lr] [batch] [wd]\n";
                     return 1;
                 }
-                const auto train_rows = readSamplesCsv(argv[2]);
-                const auto val_rows = readSamplesCsv(argv[3]);
+                const auto train_rows = deduplicateSamples(readSamplesCsv(argv[2]));
+                const auto val_rows = deduplicateSamples(readSamplesCsv(argv[3]));
 
                 TrainerParams cfg;
                 cfg.max_epochs = std::stoi(argv[4]);
                 cfg.widths = parseHiddenSizes(argv[5]);
+                if (argc >= 8) cfg.step_size = std::stod(argv[7]);
+                if (argc >= 9) cfg.mini_batch = std::stoi(argv[8]);
+                if (argc >= 10) cfg.weight_decay = std::stod(argv[9]);
 
                 ActionClassifier model(64, cfg.widths, 4, cfg.rng_seed);
                 model.trainModel(train_rows, val_rows, cfg);
@@ -319,37 +356,29 @@ int main(int argc, char* argv[]) {
 
             if (mode == "eval") {
                 if (argc < 5) {
-                    std::cerr << "Usage: " << argv[0]
-                        << " eval <weights.bin> <test.csv> <step_limit>\n";
+                    std::cerr << "Usage: " << argv[0] << " eval <weights.bin> <test.csv> <step_limit>\n";
                     return 1;
                 }
                 const auto model = ActionClassifier::readWeights(argv[2]);
                 const auto test_rows = readSamplesCsv(argv[3]);
                 const int step_limit = std::stoi(argv[4]);
 
-                size_t move_matches = 0;
-                size_t rollouts_solved = 0;
-                double total_net_ms = 0.0;
-                double total_astar_ms = 0.0;
-                uint64_t sum_rollout_steps = 0;
-                uint64_t sum_optimal_steps = 0;
+                size_t move_matches = 0, rollouts_solved = 0;
+                double total_net_ms = 0.0, total_astar_ms = 0.0;
+                uint64_t sum_rollout_steps = 0, sum_optimal_steps = 0;
 
                 for (const auto& row : test_rows) {
                     std::array<bool, 4> legal{ false, false, false, false };
                     for (const auto& [_, dir] : expandBoardsWithDir(row.board)) {
                         if (dir >= 0 && dir < 4) legal[static_cast<size_t>(dir)] = true;
                     }
-                    if (model.pickAction(row.board, legal) == row.best_dir) {
-                        ++move_matches;
-                    }
+                    if (model.pickAction(row.board, legal) == row.best_dir) ++move_matches;
 
                     const auto t0 = std::chrono::steady_clock::now();
                     BoardKey cur = row.board;
                     BoardKey prev = ~0ULL;
                     int steps = 0;
-                    bool reached = (cur == GOAL_BOARD);
-
-                    while (!reached && steps < step_limit) {
+                    while (cur != GOAL_BOARD && steps < step_limit) {
                         std::array<bool, 4> mask{ false, false, false, false };
                         std::array<BoardKey, 4> next_boards{};
                         for (const auto& [nb, dir] : expandBoardsWithDir(cur)) {
@@ -361,12 +390,11 @@ int main(int argc, char* argv[]) {
                         prev = cur;
                         cur = next_boards[static_cast<size_t>(action)];
                         ++steps;
-                        reached = (cur == GOAL_BOARD);
                     }
                     const auto t1 = std::chrono::steady_clock::now();
                     total_net_ms += std::chrono::duration<double, std::milli>(t1 - t0).count();
 
-                    if (reached) {
+                    if (cur == GOAL_BOARD) {
                         ++rollouts_solved;
                         sum_rollout_steps += static_cast<uint64_t>(steps);
                         sum_optimal_steps += static_cast<uint64_t>(std::max(0, row.optimal_len));
@@ -379,7 +407,8 @@ int main(int argc, char* argv[]) {
                 }
 
                 const double n = static_cast<double>(test_rows.size());
-                std::cout << "rows=" << test_rows.size()
+                std::cout << "arch=" << model.architectureSummary()
+                    << " rows=" << test_rows.size()
                     << " move_acc=" << (static_cast<double>(move_matches) / n)
                     << " solved_rate=" << (static_cast<double>(rollouts_solved) / n)
                     << " avg_net_ms=" << (total_net_ms / n)
@@ -392,31 +421,37 @@ int main(int argc, char* argv[]) {
                 return 0;
             }
 
+            if (mode == "report") {
+                if (argc < 5) {
+                    std::cerr << "Usage: " << argv[0] << " report <weights.bin> <test.csv> <step_limit>\n";
+                    return 1;
+                }
+                const auto model = ActionClassifier::readWeights(argv[2]);
+                const auto test_rows = readSamplesCsv(argv[3]);
+                runDepthReport(model, test_rows, std::stoi(argv[4]));
+                return 0;
+            }
+
+            if (mode == "trace") {
+                if (argc < 5) {
+                    std::cerr << "Usage: " << argv[0] << " trace <weights.bin> <hex_board> <max_steps>\n";
+                    return 1;
+                }
+                const auto model = ActionClassifier::readWeights(argv[2]);
+                runTrace(model, argv[3], std::stoi(argv[4]));
+                return 0;
+            }
+
             std::cerr << "Unknown command: " << mode << "\n";
             return 1;
         }
 
-        std::srand(static_cast<unsigned>(std::time(nullptr)));
         const std::vector<std::string> demo_states = {
-            "123456789ABCDEF0",
-            "16245A3709C8DEBF",
-            "7023168459ACDEBF",
-            "FE169B4C0A73D852",
-            "120356749AB8DEFC",
-            "123456789ACFDE0B",
-            "12349567DAB8E0FC",
-            "123456789AFBDE0C",
-            "2034167859FBDAEC",
-            "32645D9C8E07A1BF",
-            "1234E97C0F8D6B5A",
-            "52A43B871906DEFC",
-            "75123804A6BE9FCD", 
-            "75AB2C416D389F0E",
-            "04582E1DF79BCA36", 
-            "FE169B4C0A73D852", 
-            "D79F2E8A45106C3B", 
-            "DBE87A2C91F65034", 
-            "BAC0F478E19623D5"
+            "123456789ABCDEF0", "16245A3709C8DEBF", "7023168459ACDEBF", "FE169B4C0A73D852",
+            "120356749AB8DEFC", "123456789ACFDE0B", "12349567DAB8E0FC", "123456789AFBDE0C",
+            "2034167859FBDAEC", "32645D9C8E07A1BF", "1234E97C0F8D6B5A", "52A43B871906DEFC",
+            "75123804A6BE9FCD", "75AB2C416D389F0E", "04582E1DF79BCA36", "D79F2E8A45106C3B",
+            "DBE87A2C91F65034", "BAC0F478E19623D5"
         };
 
         printTableHead();

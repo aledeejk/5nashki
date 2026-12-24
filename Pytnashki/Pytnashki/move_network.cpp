@@ -337,3 +337,12 @@ ActionClassifier ActionClassifier::readWeights(const std::string& file_path) {
 
     return loaded;
 }
+
+std::string ActionClassifier::architectureSummary() const {
+    if (blocks_.empty()) return "empty";
+    std::string out = std::to_string(input_size_);
+    for (const auto& blk : blocks_) {
+        out += "->" + std::to_string(blk.out_dim);
+    }
+    return out;
+}
